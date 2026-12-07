@@ -1,0 +1,8 @@
+{
+  "description": "A large, soft room around a dry source. Adds a 2 s tail so the reverb rings out. -16 LUFS.",
+  "target_lufs": -16,
+  "tail_seconds": 2.0,
+  "chain": [
+    {"builtin": "Reverb", "room_size": 0.75, "damping": 0.4, "wet_level": 0.28, "dry_level": 0.8, "width": 1.0}
+  ]
+}

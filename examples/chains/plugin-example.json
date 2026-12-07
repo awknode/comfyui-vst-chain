@@ -1,0 +1,9 @@
+{
+  "description": "Template for your own plugins: replace the names with ones from VST Chain Info > list. Not runnable as is.",
+  "target_lufs": -16,
+  "chain": [
+    {"plugin": "YourSaturator", "params": {"drive": 40, "mix": 50}},
+    {"plugin": "YourTapeEmulation", "state": "my-tape-preset"},
+    {"builtin": "Compressor", "threshold_db": -20, "ratio": 2.0}
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "description": "Small-speaker radio voice: band-limited 300 Hz to 3.4 kHz, firm compression, a touch of drive. -16 LUFS.",
+  "target_lufs": -16,
+  "chain": [
+    {"builtin": "HighpassFilter", "cutoff_frequency_hz": 300},
+    {"builtin": "LowpassFilter", "cutoff_frequency_hz": 3400},
+    {"builtin": "Compressor", "threshold_db": -24, "ratio": 4.0, "attack_ms": 5, "release_ms": 120},
+    {"builtin": "Distortion", "drive_db": 6}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "description": "Gentle warmth and glue for a finished mix: low-shelf lift, soft air cut, slow compression. -14 LUFS.",
+  "target_lufs": -14,
+  "chain": [
+    {"builtin": "LowShelfFilter", "cutoff_frequency_hz": 120, "gain_db": 1.5, "q": 0.7},
+    {"builtin": "HighShelfFilter", "cutoff_frequency_hz": 9000, "gain_db": -1.0, "q": 0.7},
+    {"builtin": "Compressor", "threshold_db": -18, "ratio": 2.0, "attack_ms": 30, "release_ms": 250}
+  ]
+}
