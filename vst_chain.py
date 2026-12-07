@@ -34,9 +34,17 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-HOME = Path(os.environ.get("VST_CHAIN_HOME") or HERE / "user")
-CHAINS, STATES, JOBS = HOME / "chains", HOME / "states", HOME / "jobs"
 EXAMPLES = HERE / "examples" / "chains"
+SETTINGS_ENV = ("VST_CHAIN_HOME", "VST_CHAIN_PLUGIN_PATHS")  # carried across the Windows desktop relay
+
+
+def set_home() -> None:
+    global HOME, CHAINS, STATES, JOBS
+    HOME = Path(os.environ.get("VST_CHAIN_HOME") or HERE / "user")
+    CHAINS, STATES, JOBS = HOME / "chains", HOME / "states", HOME / "jobs"
+
+
+set_home()
 
 
 def vst3_roots() -> list[Path]:
@@ -265,7 +273,8 @@ def _relay(argv: list[str], timeout_s: int) -> None:
     JOBS.mkdir(parents=True, exist_ok=True)
     jid = uuid.uuid4().hex[:12]
     args_f, out_f, cmd_f = JOBS / f"{jid}.args.json", JOBS / f"{jid}.out", JOBS / f"{jid}.cmd"
-    args_f.write_text(json.dumps(argv), "utf-8")
+    env = {k: os.environ[k] for k in SETTINGS_ENV if os.environ.get(k)}
+    args_f.write_text(json.dumps({"argv": argv, "env": env}), "utf-8")
     cmd_f.write_text(f'@"{sys.executable}" "{Path(__file__).resolve()}" --args-file "{args_f}" > "{out_f}.part" 2>nul\r\n'
                      f'@move /y "{out_f}.part" "{out_f}" >nul\r\n', "utf-8")
     task = f"VSTChain-{jid}"
@@ -423,7 +432,10 @@ def main() -> None:
     p.add_argument("--tail", type=float, default=0.0)
     argv = sys.argv[1:]
     if argv[:1] == ["--args-file"]:  # the desktop-session side of a relay
-        argv = json.loads(Path(argv[1]).read_text("utf-8"))
+        job = json.loads(Path(argv[1]).read_text("utf-8"))
+        argv = job["argv"]
+        os.environ.update({k: v for k, v in job.get("env", {}).items() if k in SETTINGS_ENV})
+        set_home()
     elif os.name == "nt" and _session_id() == 0 and os.environ.get("VST_CHAIN_NO_RELAY") != "1":
         a = ap.parse_args(argv)  # validate here, run there
         _relay(argv, int((a.minutes * 60 + 120) if a.cmd == "capture" else 900))

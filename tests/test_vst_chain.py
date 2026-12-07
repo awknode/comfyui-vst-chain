@@ -93,3 +93,17 @@ def test_peak_limit_never_exceeds_ceiling():
     assert vst_chain.peak_db(y) <= -1.0 + 1e-3
     quiet = slice(SR, 2 * SR)  # far from the spike, a -0.09 dB tone only drops to the ceiling
     assert np.max(np.abs(y[:, quiet])) == pytest.approx(10 ** (-1 / 20), rel=1e-3)
+
+
+def test_relay_job_carries_settings(tmp_path):
+    """A desktop-relay job file restores VST_CHAIN_HOME, so the relayed run sees the caller's own chains."""
+    home = tmp_path / "home"
+    (home / "chains").mkdir(parents=True)
+    (home / "chains" / "mine.json").write_text(json.dumps({"description": "own", "chain": []}))
+    job = tmp_path / "job.args.json"
+    job.write_text(json.dumps({"argv": ["chains"], "env": {"VST_CHAIN_HOME": str(home), "PATH": "ignored"}}))
+    env = {k: v for k, v in os.environ.items() if k != "VST_CHAIN_HOME"}
+    p = subprocess.run([sys.executable, str(HERE / "vst_chain.py"), "--args-file", str(job)],
+                       capture_output=True, text=True, env=env)
+    res = json.loads(p.stdout.strip().splitlines()[-1])
+    assert "mine" in {c["name"] for c in res["chains"]}
