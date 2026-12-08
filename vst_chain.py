@@ -6,10 +6,12 @@ here moves, copies or writes plugin files.
 
   python vst_chain.py list [--filter TEXT]
   python vst_chain.py params --plugin NAME
-  python vst_chain.py chains
+  python vst_chain.py chains [--strict]        (names, defaults, revision, runnable + reason)
+  python vst_chain.py doctor                   (can this Python run the engine?)
   python vst_chain.py capture --plugin NAME --name STATE   (opens the plugin's window: pick a preset, close it)
   python vst_chain.py state --plugin NAME --out STATE [--params JSON] [--raw-params JSON] [--state-in STATE]
-  python vst_chain.py process --in IN --out OUT --chain CHAIN [--sr N] [--lufs L] [--ceiling DB] [--tail S]
+  python vst_chain.py process --in IN --out OUT --chain CHAIN [--sr N] [--loudness chain|off|target] [--lufs L]
+                     [--ceiling DBTP] [--tail S] [--expect-revision R] [--strict]
 
 IN/OUT: .wav/.flac/.aiff/.mp3 (read) or .npy (float32, shape [channels, samples]; pass --sr).
 CHAIN: a saved chain name (see `chains`), JSON text, or a .json path. A saved chain is
@@ -18,6 +20,12 @@ Stages, in order:
   {"plugin": "MyCompressor", "params": {"mix": 50}, "preset": "/path/x.vstpreset", "state": "my-preset", "bypass": false}
   {"builtin": "Reverb", "room_size": 0.4}
 Every command prints one JSON object on stdout. Errors: {"error": ...} and exit code 1.
+
+Audio contract (process): mono or stereo only (more channels are refused). Effects make mono stereo, and a
+tail makes the result longer. Loudness has three cases: chain (the chain's target_lufs, if any), off (effects
+and ceiling only) and target (--lufs). The ceiling is a TRUE-PEAK ceiling (4x oversampled), held by a look-ahead
+limiter plus a final check; the caller's ceiling always wins over the chain's, and no chain can set it above
+0 dBTP. Loudness is a target: very short or silent audio reports loudness_status "not_measurable".
 
 Folders (VST_CHAIN_HOME, default: the "user" folder next to this file): chains/ for your chains and states/
 for captured plugin states. The example chains in examples/chains are listed too. Extra plugin folders:
@@ -33,15 +41,19 @@ from pathlib import Path
 
 import numpy as np
 
+VERSION = "0.2.0"
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE / "examples" / "chains"
 SETTINGS_ENV = ("VST_CHAIN_HOME", "VST_CHAIN_PLUGIN_PATHS")  # carried across the Windows desktop relay
+MAX_CHANNELS = 2          # mono or stereo in; more channels are refused, never folded down silently
+TRUE_PEAK_OVERSAMPLE = 4  # ITU-R BS.1770 true-peak estimate
+NAME_RE = r"[A-Za-z0-9][\w.-]{0,79}"  # a bare chain/state/preset name: no folders, no paths
 
 
 def set_home() -> None:
-    global HOME, CHAINS, STATES, JOBS
+    global HOME, CHAINS, STATES, PRESETS, JOBS
     HOME = Path(os.environ.get("VST_CHAIN_HOME") or HERE / "user")
-    CHAINS, STATES, JOBS = HOME / "chains", HOME / "states", HOME / "jobs"
+    CHAINS, STATES, PRESETS, JOBS = HOME / "chains", HOME / "states", HOME / "presets", HOME / "jobs"
 
 
 set_home()
@@ -93,7 +105,15 @@ def scan() -> dict[str, str]:
     return dict(sorted(found.items(), key=lambda kv: kv[0].lower()))
 
 
-def resolve(name: str, plugins: dict[str, str]) -> str:
+def resolve(name: str, plugins: dict[str, str], strict: bool = False) -> str:
+    """Strict (the ComfyUI node and route): only an installed plugin's exact name, case ignored."""
+    if strict:
+        if any(c in str(name) for c in "/\\:"):
+            raise ValueError("a plugin is given by its installed name, not a path")
+        hit = plugins.get(name) or {k.lower(): v for k, v in plugins.items()}.get(str(name).lower())
+        if not hit:
+            raise ValueError(f"plugin {name!r} is not installed in a VST3 folder")
+        return hit
     if Path(name).suffix.lower() == ".vst3" and Path(name).exists():
         return name
     if name in plugins:
@@ -107,9 +127,9 @@ def resolve(name: str, plugins: dict[str, str]) -> str:
     raise ValueError(f"plugin {name!r} not found" + (f"; did you mean one of {close[:12]}" if close else ""))
 
 
-def load(name: str, plugins: dict[str, str], plugin_name: str | None = None):
+def load(name: str, plugins: dict[str, str], plugin_name: str | None = None, strict: bool = False):
     import pedalboard
-    path = resolve(name, plugins)
+    path = resolve(name, plugins, strict)
     try:
         return pedalboard.load_plugin(path, plugin_name=plugin_name) if plugin_name else pedalboard.load_plugin(path)
     except ValueError as e:  # shell bundles (e.g. WaveShell) hold several plugins: the message lists them
@@ -135,15 +155,26 @@ def describe(plugin) -> list[dict]:
     return rows
 
 
+def check_channels(n: int) -> None:
+    if not 1 <= n <= MAX_CHANNELS:
+        raise ValueError(f"audio has {n} channels; only mono or stereo is supported (mix it down first)")
+
+
 def read_audio(path: str, sr: int | None) -> tuple[np.ndarray, int]:
     if path.lower().endswith(".npy"):
         if not sr:
             raise ValueError("--sr is required with .npy input")
         a = np.load(path).astype(np.float32)
-        return (a[None, :] if a.ndim == 1 else a), int(sr)
-    from pedalboard.io import AudioFile
-    with AudioFile(path) as f:
-        return f.read(f.frames).astype(np.float32), int(f.samplerate)
+        a = a[None, :] if a.ndim == 1 else a
+        sr = int(sr)
+    else:
+        from pedalboard.io import AudioFile
+        with AudioFile(path) as f:
+            a, sr = f.read(f.frames).astype(np.float32), int(f.samplerate)
+    if a.ndim != 2:
+        raise ValueError(f"audio must be [channels, samples], got shape {list(a.shape)}")
+    check_channels(a.shape[0])
+    return a, sr
 
 
 def write_audio(path: str, audio: np.ndarray, sr: int) -> None:
@@ -169,22 +200,69 @@ def peak_db(audio: np.ndarray) -> float:
     return round(20 * np.log10(p), 2) if p > 0 else -120.0
 
 
+def true_peak_envelope(audio: np.ndarray) -> np.ndarray:
+    """Per-sample true-peak magnitude (max over channels) from a 4x oversampled signal (ITU-R BS.1770-4)."""
+    from scipy.signal import resample_poly
+    n = audio.shape[1]
+    if n == 0:
+        return np.zeros(0)
+    up = np.abs(resample_poly(audio.astype(np.float64), TRUE_PEAK_OVERSAMPLE, 1, axis=1)).max(axis=0)
+    up = up[: n * TRUE_PEAK_OVERSAMPLE].reshape(n, TRUE_PEAK_OVERSAMPLE).max(axis=1)
+    # an inter-sample peak sits between two samples: let both see it
+    env = np.maximum(up, np.abs(audio).max(axis=0))
+    env[1:] = np.maximum(env[1:], up[:-1])
+    return env
+
+
+def true_peak_db(audio: np.ndarray) -> float:
+    env = true_peak_envelope(audio) if audio.size else np.zeros(0)
+    p = float(env.max()) if env.size else 0.0
+    return round(20 * np.log10(p), 2) if p > 0 else -120.0
+
+
 def peak_limit(audio: np.ndarray, sr: int, ceiling_db: float, lookahead_ms: float = 5.0) -> np.ndarray:
-    """Transparent look-ahead limiter: gain dips only around peaks, never above the ceiling (sample peak)."""
+    """Transparent look-ahead TRUE-PEAK limiter: gain dips only around peaks.
+
+    The gain curve is built from the 4x oversampled envelope, then the result is measured again the same way
+    and any remainder (smoothing, filter ringing) is removed with a final static trim, so the returned audio's
+    true peak is at or below the ceiling.
+    """
     from scipy.ndimage import minimum_filter1d, uniform_filter1d
     ceil = 10 ** (ceiling_db / 20)
-    env = np.max(np.abs(audio), axis=0)
-    need = np.minimum(1.0, ceil / np.maximum(env, 1e-12))
+    need = np.minimum(1.0, ceil / np.maximum(true_peak_envelope(audio), 1e-12))
     n = max(1, int(sr * lookahead_ms / 1000))
     gain = uniform_filter1d(minimum_filter1d(need, size=2 * n + 1, mode="nearest"), size=n, mode="nearest")
-    gain = np.minimum(gain, need)  # guarantee: never above the ceiling
-    return (audio * gain[None, :]).astype(np.float32)
+    gain = np.minimum(gain, need)
+    out_ = (audio * gain[None, :]).astype(np.float32)
+    for _ in range(4):
+        over = true_peak_db(out_) - ceiling_db
+        if over <= 0:
+            break
+        out_ = (out_ * 10 ** (-(over + 0.02) / 20)).astype(np.float32)
+    return out_
 
 
-def state_path(name: str) -> Path:
-    """A bare name ("my-preset") lives in <home>/states/<name>.bin; a full path is used as given."""
+def _bare(name: str, what: str) -> str:
+    import re
+    if not isinstance(name, str) or not re.fullmatch(NAME_RE, name) or ".." in name:
+        raise ValueError(f"{what} must be a bare name (letters, digits, . _ -), not a path")
+    return name
+
+
+def state_path(name: str, strict: bool = False) -> Path:
+    """A bare name ("my-preset") lives in <home>/states/<name>.bin; a full path is used as given (CLI only)."""
+    if strict:
+        _bare(name, "state")
     p = Path(name)
     return p if p.is_absolute() else STATES / (name if name.endswith(".bin") else name + ".bin")
+
+
+def preset_path(name: str, strict: bool = False) -> Path:
+    """Strict: a bare name in <home>/presets/<name>.vstpreset. CLI: any .vstpreset path too."""
+    if strict:
+        _bare(name, "preset")
+        return PRESETS / (name if name.endswith(".vstpreset") else name + ".vstpreset")
+    return Path(name)
 
 
 def _own_windows() -> int:
@@ -300,7 +378,7 @@ def _relay(argv: list[str], timeout_s: int) -> None:
                 pass
 
 
-def build_stage(stage: dict, plugins: dict[str, str]):
+def build_stage(stage: dict, plugins: dict[str, str], strict: bool = False):
     import pedalboard
     if "builtin" in stage:
         name = stage["builtin"]
@@ -310,13 +388,13 @@ def build_stage(stage: dict, plugins: dict[str, str]):
         return getattr(pedalboard, name)(**kwargs), name
     if "plugin" not in stage:
         raise ValueError(f"stage needs 'plugin' or 'builtin': {stage}")
-    plugin = load(stage["plugin"], plugins, stage.get("plugin_name"))
+    plugin = load(stage["plugin"], plugins, stage.get("plugin_name"), strict)
     if getattr(plugin, "is_instrument", False):
         raise ValueError(f"{stage['plugin']} is an instrument, not an effect; this tool processes audio only")
     if stage.get("state"):  # a state captured with `capture` (e.g. a factory preset picked in the plugin's own UI)
-        plugin.raw_state = state_path(stage["state"]).read_bytes()
+        plugin.raw_state = state_path(stage["state"], strict).read_bytes()
     if stage.get("preset"):
-        plugin.load_preset(stage["preset"])
+        plugin.load_preset(str(preset_path(stage["preset"], strict)))
     for key, value in (stage.get("params") or {}).items():
         if key not in plugin.parameters:
             raise ValueError(f"{stage['plugin']}: no parameter {key!r}; run params to list them")
@@ -330,87 +408,239 @@ def build_stage(stage: dict, plugins: dict[str, str]):
 
 def chain_files() -> dict[str, Path]:
     """Saved chains by name: yours (<home>/chains) override the examples of the same name."""
+    import re
     found = {}
     for d in (EXAMPLES, CHAINS):
         if d.is_dir():
-            found.update({f.stem: f for f in sorted(d.glob("*.json"))})
+            found.update({f.stem: f for f in sorted(d.glob("*.json")) if re.fullmatch(NAME_RE, f.stem)})
     return dict(sorted(found.items()))
 
 
-def load_chain(spec: str) -> tuple[list, dict]:
-    """A named chain, a .json path, or inline JSON. Returns (stages, defaults)."""
-    import re
-    spec = spec.strip()
-    named = chain_files()
-    if re.fullmatch(r"[\w.-]+", spec) and spec in named:
-        data = json.loads(named[spec].read_text("utf-8"))
-    elif spec.endswith(".json") and Path(spec).is_file():
-        data = json.loads(Path(spec).read_text("utf-8"))
-    elif spec[:1] in "[{":
-        data = json.loads(spec)
-    else:
-        raise ValueError(f"no chain named {spec!r}; saved chains: {sorted(named)}")
+def _parse_chain(data) -> tuple[list, dict]:
     if isinstance(data, list):
         return data, {}
-    stages = data.get("chain") or [data]
+    if not isinstance(data, dict):
+        raise ValueError("a chain is a JSON object or a list of stages")
+    stages = data.get("chain") if "chain" in data else [data]
+    if not isinstance(stages, list) or not all(isinstance(st, dict) for st in stages):
+        raise ValueError("'chain' must be a list of stage objects")
     return stages, {k: v for k, v in data.items() if k != "chain"}
 
 
-def cmd_chains() -> None:
-    rows = []
+def load_chain(spec: str, strict: bool = False) -> tuple[list, dict]:
+    """A named chain; on the CLI also a .json path or inline JSON. Returns (stages, defaults).
+
+    Strict (the ComfyUI node and route): ONLY a name from the approved chain folders.
+    """
+    import re
+    spec = spec.strip()
+    named = chain_files()
+    if re.fullmatch(NAME_RE, spec) and spec in named:
+        return _parse_chain(json.loads(named[spec].read_text("utf-8")))
+    if strict:
+        raise ValueError(f"no chain named {spec!r}; saved chains: {sorted(named)}")
+    if spec.endswith(".json") and Path(spec).is_file():
+        return _parse_chain(json.loads(Path(spec).read_text("utf-8")))
+    if spec[:1] in "[{":
+        return _parse_chain(json.loads(spec))
+    raise ValueError(f"no chain named {spec!r}; saved chains: {sorted(named)}")
+
+
+def chain_defaults(defaults: dict) -> dict:
+    """The chain's own target/ceiling/tail, validated. A chain may lower the ceiling, never raise it above 0 dBTP."""
+    res = {}
+    for key, lo, hi in (("target_lufs", -40.0, -5.0), ("ceiling_db", -12.0, 0.0), ("tail_seconds", 0.0, 30.0)):
+        v = defaults.get(key)
+        if v is None:
+            res[key] = None
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= float(v) <= hi:
+            raise ValueError(f"chain {key} must be a number from {lo:g} to {hi:g}, got {v!r}")
+        res[key] = float(v)
+    return res
+
+
+def _plugin_fingerprint(path: str) -> dict:
+    """What identifies an installed plugin's version without loading it: its binary and moduleinfo.json."""
+    import hashlib
+    p = Path(path)
+    st = p.stat()
+    fp = {"name": p.stem, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    bundle = next((a for a in [p, *p.parents] if a.suffix.lower() == ".vst3" and a.is_dir()), None)
+    info = bundle / "Contents" / "Resources" / "moduleinfo.json" if bundle else None
+    if info and info.is_file():
+        fp["moduleinfo"] = hashlib.sha256(info.read_bytes()).hexdigest()[:16]
+    return fp
+
+
+def _engine_versions() -> dict:
+    from importlib import metadata
+    vers = {"pack": VERSION}
+    for dist in ("pedalboard", "pyloudnorm", "scipy"):
+        try:
+            vers[dist] = metadata.version(dist)
+        except Exception:
+            vers[dist] = None
+    return vers
+
+
+def _stage_label(st: dict) -> str:
+    """A stage's display name, never a folder path (a chain author may have typed one)."""
+    v = st.get("builtin") or st.get("plugin")
+    return Path(v.replace("\\", "/")).name if isinstance(v, str) and v else "?"
+
+
+def inspect_chain(name: str, plugins: dict[str, str] | None = None) -> dict:
+    """Validate a named chain without loading any plugin and compute its revision.
+
+    The revision is an opaque hash of: the resolved chain JSON, the bytes of every state/preset it references,
+    each plugin's installed binary fingerprint, and the pack/engine versions. It changes when any of them does.
+    """
+    import hashlib
+    plugins = scan() if plugins is None else plugins
+    stages, raw_defaults = load_chain(name, strict=True)
+    defaults = chain_defaults(raw_defaults)
+    problems, refs = [], []
+    for i, st in enumerate(stages):
+        label = _stage_label(st) if _stage_label(st) != "?" else f"stage {i + 1}"
+        try:
+            if "builtin" in st:
+                if st["builtin"] not in BUILTINS:
+                    raise ValueError(f"builtin {st['builtin']!r} is not allowed")
+                continue
+            if "plugin" not in st:
+                raise ValueError("stage needs 'plugin' or 'builtin'")
+            if st.get("bypass"):
+                continue
+            refs.append({"plugin": _plugin_fingerprint(resolve(st["plugin"], plugins, strict=True))})
+            for key, fn in (("state", state_path), ("preset", preset_path)):
+                if st.get(key):
+                    f = fn(st[key], strict=True)
+                    if not f.is_file():
+                        raise ValueError(f"{key} {st[key]!r} is missing")
+                    refs.append({key: hashlib.sha256(f.read_bytes()).hexdigest()})
+        except (ValueError, OSError) as e:
+            problems.append(f"{label}: {e}")
+    blob = json.dumps({"chain": stages, "defaults": raw_defaults, "refs": refs, "engine": _engine_versions()},
+                      sort_keys=True, default=str)
+    return {"name": name, "description": str(raw_defaults.get("description", "")),
+            "stages": [_stage_label(st) for st in stages], "defaults": defaults,
+            "revision": "r1-" + hashlib.sha256(blob.encode()).hexdigest()[:32],
+            "runnable": not problems, "reason": "; ".join(problems) or None}
+
+
+def cmd_chains(strict: bool = False) -> None:
+    rows, plugins = [], scan()
     for name, f in chain_files().items():
         try:
-            stages, d = load_chain(name)
-            rows.append({"name": name, "example": f.parent == EXAMPLES, "description": d.get("description", ""),
-                         "stages": [st.get("plugin") or st.get("builtin") for st in stages],
-                         "target_lufs": d.get("target_lufs"), "tail_seconds": d.get("tail_seconds")})
+            row = inspect_chain(name, plugins)
         except Exception as e:
-            rows.append({"name": name, "error": str(e)})
-    out({"count": len(rows), "chains": rows})
+            row = {"name": name, "runnable": False, "reason": f"invalid chain file: {e}"}
+        row["example"] = f.parent == EXAMPLES
+        rows.append(row)
+    out({"count": len(rows), "chains": rows, "engine": _engine_versions()})
+
+
+def cmd_doctor() -> None:
+    """Can THIS interpreter run the engine? (Run it with the same Python the node uses: VST_CHAIN_PYTHON.)"""
+    missing = []
+    for mod in ("numpy", "scipy", "pyloudnorm", "pedalboard"):
+        try:
+            __import__(mod)
+        except Exception as e:
+            missing.append(f"{mod}: {type(e).__name__}")
+    out({"ok": not missing, "missing": missing, "python": sys.version.split()[0], "engine": _engine_versions(),
+         "plugin_folders": sum(1 for r in vst3_roots() if r.is_dir()), "max_channels": MAX_CHANNELS})
+
+
+def resolve_settings(a, defaults: dict) -> dict:
+    """Keep three loudness cases apart: chain default, off (effects + ceiling, no loudness gain), explicit target.
+
+    The ceiling given by the caller always wins; a chain's ceiling only applies when the caller gives none.
+    """
+    d = chain_defaults(defaults)
+    mode = a.loudness or ("target" if a.lufs is not None else "chain")
+    if mode == "target":
+        if a.lufs is None or not -40.0 <= a.lufs <= -5.0:
+            raise ValueError("--loudness target needs --lufs from -40 to -5")
+        target = a.lufs
+    elif mode == "off":
+        target = None
+    else:
+        target = d["target_lufs"]
+    ceiling = a.ceiling if a.ceiling is not None else (d["ceiling_db"] if d["ceiling_db"] is not None else -1.0)
+    if not -12.0 <= ceiling <= 0.0:
+        raise ValueError("ceiling must be from -12 to 0 dBTP")
+    tail = a.tail if a.tail is not None and a.tail >= 0 else (d["tail_seconds"] or 0.0)
+    if not 0.0 <= tail <= 30.0:
+        raise ValueError("tail must be from 0 to 30 s")
+    return {"loudness": mode, "target_lufs": target, "ceiling_dbtp": ceiling, "tail_seconds": tail,
+            "ceiling_source": "caller" if a.ceiling is not None else ("chain" if d["ceiling_db"] is not None
+                                                                       else "default")}
 
 
 def cmd_process(a) -> None:
     plugins = scan()
-    chain, defaults = load_chain(a.chain)
-    if a.lufs is None and defaults.get("target_lufs") is not None:
-        a.lufs = float(defaults["target_lufs"])
-    if a.tail <= 0 and defaults.get("tail_seconds"):
-        a.tail = float(defaults["tail_seconds"])
-    if a.ceiling == -1.0 and defaults.get("ceiling_db") is not None:
-        a.ceiling = float(defaults["ceiling_db"])
+    chain, defaults = load_chain(a.chain, a.strict)
+    if a.strict or a.expect_revision:
+        info = inspect_chain(a.chain, plugins)
+        if a.expect_revision and info["revision"] != a.expect_revision:
+            raise ValueError(f"chain {a.chain!r} changed since it was listed (revision {info['revision']}); "
+                             "list the chains again")
+        if not info["runnable"]:
+            raise ValueError(f"chain {a.chain!r} cannot run: {info['reason']}")
+    eff = resolve_settings(a, defaults)
     audio, sr = read_audio(a.inp, a.sr)
-    report = {"in": a.inp, "sr": sr, "channels": int(audio.shape[0]), "seconds": round(audio.shape[1] / sr, 3),
-              "lufs_in": lufs(audio, sr), "peak_in_db": peak_db(audio), "stages": []}
-    if a.tail > 0:
-        audio = np.concatenate([audio, np.zeros((audio.shape[0], int(a.tail * sr)), np.float32)], axis=1)
+    report = {"sr": sr, "channels_in": int(audio.shape[0]), "seconds_in": round(audio.shape[1] / sr, 3),
+              "lufs_in": lufs(audio, sr), "true_peak_in_dbtp": true_peak_db(audio), "settings": eff, "stages": []}
+    if not a.strict:
+        report["in"] = a.inp
+    if a.strict or a.expect_revision:
+        report["revision"] = info["revision"]
+    if eff["tail_seconds"] > 0:
+        audio = np.concatenate([audio, np.zeros((audio.shape[0], int(eff["tail_seconds"] * sr)), np.float32)],
+                               axis=1)
     from pedalboard import Pedalboard
     stages = []
     for st in chain:
         if st.get("bypass"):
             report["stages"].append({"stage": st.get("plugin") or st.get("builtin"), "bypassed": True})
             continue
-        fx, label = build_stage(st, plugins)
+        fx, label = build_stage(st, plugins, a.strict)
         stages.append(fx)
         report["stages"].append({"stage": label})
     if audio.shape[0] == 1 and stages:
         audio = np.repeat(audio, 2, axis=0)  # most effects expect stereo; a mono source comes out stereo
         report["upmixed_to_stereo"] = True
     result = Pedalboard(stages)(audio, sr, reset=True) if stages else audio
-    # Loudness to target, then a transparent look-ahead peak limiter (pedalboard's Limiter is a compressor plus a
-    # limiter with make-up gain, so it raises loudness). Two passes: limiting lowers loudness a little.
-    for _ in range(2 if a.lufs is not None else 1):
-        if a.lufs is not None:
+    if result.ndim != 2 or result.shape[0] > MAX_CHANNELS:
+        raise ValueError(f"the chain returned {result.shape[0]} channels; only mono or stereo is supported")
+    # Loudness to target (only in chain/target mode), then the true-peak limiter, which always runs.
+    # Two passes: limiting lowers loudness a little. pedalboard's own Limiter adds make-up gain, so it is not used.
+    target = eff["target_lufs"]
+    for _ in range(2 if target is not None else 1):
+        if target is not None:
             now = lufs(result, sr)
             if now is not None:
-                g = a.lufs - now
+                g = target - now
                 result = result * (10 ** (g / 20))
                 report["gain_to_target_db"] = round(report.get("gain_to_target_db", 0) + g, 2)
-        if peak_db(result) > a.ceiling:
-            result = peak_limit(result, sr, a.ceiling)
+        if true_peak_db(result) > eff["ceiling_dbtp"]:
+            result = peak_limit(result, sr, eff["ceiling_dbtp"])
             report["ceiling_limited"] = True
-    write_audio(a.out, result.astype(np.float32), sr)
-    report.update(out=a.out, lufs_out=lufs(result, sr), peak_out_db=peak_db(result),
-                  seconds_out=round(result.shape[1] / sr, 3))
+    result = result.astype(np.float32)
+    write_audio(a.out, result, sr)
+    lufs_out = lufs(result, sr)
+    report.update(lufs_out=lufs_out, true_peak_out_dbtp=true_peak_db(result), peak_out_db=peak_db(result),
+                  channels_out=int(result.shape[0]), seconds_out=round(result.shape[1] / sr, 3))
+    if target is None:
+        report["loudness_status"] = "off" if lufs_out is not None else "not_measurable"
+    elif lufs_out is None:
+        report["loudness_status"] = "not_measurable"  # too short or silent: integrated loudness has no value
+    else:
+        report["loudness_status"] = "target_met" if abs(lufs_out - target) <= 0.5 else "target_missed"
+    if not a.strict:
+        report["out"] = a.out
     out(report)
 
 
@@ -421,15 +651,23 @@ def main() -> None:
     p = sub.add_parser("params"); p.add_argument("--plugin", required=True); p.add_argument("--plugin-name")
     p = sub.add_parser("capture"); p.add_argument("--plugin", required=True); p.add_argument("--name", required=True)
     p.add_argument("--plugin-name"); p.add_argument("--state-in"); p.add_argument("--minutes", type=float, default=20)
-    sub.add_parser("chains")
+    p = sub.add_parser("chains"); p.add_argument("--strict", action="store_true")
+    sub.add_parser("doctor")
     p = sub.add_parser("state"); p.add_argument("--plugin", required=True); p.add_argument("--out", required=True)
     p.add_argument("--plugin-name"); p.add_argument("--state-in"); p.add_argument("--params", default="{}")
     p.add_argument("--raw-params", default="{}", help="normalised 0..1 values, exact (what presets store)")
     p = sub.add_parser("process")
     p.add_argument("--in", dest="inp", required=True); p.add_argument("--out", required=True)
     p.add_argument("--chain", required=True); p.add_argument("--sr", type=int)
-    p.add_argument("--lufs", type=float); p.add_argument("--ceiling", type=float, default=-1.0)
-    p.add_argument("--tail", type=float, default=0.0)
+    p.add_argument("--loudness", choices=["chain", "off", "target"],
+                   help="chain: the chain's own target (default); off: no loudness gain; target: --lufs")
+    p.add_argument("--lufs", type=float, help="loudness target, -40 to -5 (implies --loudness target)")
+    p.add_argument("--ceiling", type=float, help="true-peak ceiling in dBTP, -12 to 0 (default: chain's, else -1)")
+    p.add_argument("--tail", type=float, help="seconds of silence added for tails (default: the chain's)")
+    p.add_argument("--expect-revision", help="refuse unless the chain still has this revision (from `chains`)")
+    p.add_argument("--strict", action="store_true",
+                   help="what the ComfyUI node uses: named chains only, installed plugins by name, bare "
+                        "state/preset names, no paths in the report")
     argv = sys.argv[1:]
     if argv[:1] == ["--args-file"]:  # the desktop-session side of a relay
         job = json.loads(Path(argv[1]).read_text("utf-8"))
@@ -450,7 +688,9 @@ def main() -> None:
             out({"plugin": a.plugin, "is_instrument": bool(getattr(plugin, "is_instrument", False)),
                  "parameters": describe(plugin)})
         elif a.cmd == "chains":
-            cmd_chains()
+            cmd_chains(a.strict)
+        elif a.cmd == "doctor":
+            cmd_doctor()
         elif a.cmd == "state":
             plugin = load(a.plugin, scan(), a.plugin_name)
             if a.state_in:
