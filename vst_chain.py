@@ -494,7 +494,8 @@ def inspect_chain(name: str, plugins: dict[str, str] | None = None) -> dict:
     """Validate a named chain without loading any plugin and compute its revision.
 
     The revision is an opaque hash of: the resolved chain JSON, the bytes of every state/preset it references,
-    each plugin's installed binary fingerprint, and the pack/engine versions. It changes when any of them does.
+    each plugin's installed binary fingerprint, and the pack version. It changes when any of them does, and is
+    the same whichever Python computes it.
     """
     import hashlib
     plugins = scan() if plugins is None else plugins
@@ -521,7 +522,9 @@ def inspect_chain(name: str, plugins: dict[str, str] | None = None) -> dict:
                     refs.append({key: hashlib.sha256(f.read_bytes()).hexdigest()})
         except (ValueError, OSError) as e:
             problems.append(f"{label}: {e}")
-    blob = json.dumps({"chain": stages, "defaults": raw_defaults, "refs": refs, "engine": _engine_versions()},
+    # Only what is the same from every interpreter: the pack version, not the libraries of whichever Python
+    # computes it (ComfyUI's and the worker's may differ). Library versions are reported by `doctor`/`chains`.
+    blob = json.dumps({"chain": stages, "defaults": raw_defaults, "refs": refs, "pack": VERSION},
                       sort_keys=True, default=str)
     return {"name": name, "description": str(raw_defaults.get("description", "")),
             "stages": [_stage_label(st) for st in stages], "defaults": defaults,

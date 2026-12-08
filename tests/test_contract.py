@@ -242,3 +242,13 @@ def test_node_refuses_more_than_two_channels_before_running():
         shape = (1, 6, 48000)
     with pytest.raises(ValueError, match="6 channels"):
         node.VSTChain().run({"waveform": Wave(), "sample_rate": SR}, "warm-master", "off", -14.0, -1.0, -1.0)
+
+
+def test_revision_is_the_same_from_node_and_worker(tmp_path, monkeypatch):
+    """IS_CHANGED (ComfyUI's Python) and the chain list (the worker's Python) must agree on a chain's revision."""
+    monkeypatch.setenv("VST_CHAIN_HOME", str(tmp_path))
+    node = _load_node_module()
+    node.engine.set_home()
+    listed = next(c for c in run("chains", "--strict", home=tmp_path)[1]["chains"] if c["name"] == "warm-master")
+    monkeypatch.setattr(node.engine, "_engine_versions", lambda: {"pack": node.engine.VERSION, "pedalboard": "other"})
+    assert node.VSTChain.IS_CHANGED(chain="warm-master") == listed["revision"]
