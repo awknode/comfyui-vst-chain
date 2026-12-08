@@ -62,8 +62,10 @@ Through the node and the routes, the engine only accepts:
 - plugins by their **installed name** from the VST3 folders (no `.vst3` paths, no fuzzy matching);
 - states and presets as **bare names** inside `user/states/` and `user/presets/` (no folders, no `..`).
 
-So a ComfyUI that listens on a network cannot be pointed at arbitrary files. The command line keeps paths
-and inline JSON for your own use.
+This holds for every mode of both nodes: **VST Chain Info** looks plugins up (`list`, `params`) by installed
+name only, and errors carry file names, never folders. So a ComfyUI that listens on a network cannot be pointed
+at arbitrary files. The command line keeps paths and inline JSON for your own use (`--strict` shows what the
+node accepts).
 
 ## Chain revision and caching
 

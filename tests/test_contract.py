@@ -252,3 +252,44 @@ def test_revision_is_the_same_from_node_and_worker(tmp_path, monkeypatch):
     listed = next(c for c in run("chains", "--strict", home=tmp_path)[1]["chains"] if c["name"] == "warm-master")
     monkeypatch.setattr(node.engine, "_engine_versions", lambda: {"pack": node.engine.VERSION, "pedalboard": "other"})
     assert node.VSTChain.IS_CHANGED(chain="warm-master") == listed["revision"]
+
+
+# ---- 6b. Info node modes are strict too (review of f3d8c1b) ----------------------------------------------------
+@pytest.mark.parametrize("plugin", ["ABS_PLUGIN", "C:\\Program Files\\Common Files\\VST3\\Fake.vst3", "../vst3/Fake.vst3", "Fak"])
+def test_strict_params_takes_installed_names_only(tmp_path, fake_plugin, plugin):
+    if plugin == "ABS_PLUGIN":
+        plugin = str(fake_plugin)  # the very same installed plugin, but by path: never loaded
+    code, res = run("params", "--strict", "--plugin", plugin, home=tmp_path)
+    assert code == 1 and ("not a path" in res["error"] or "not installed" in res["error"]), res
+    assert str(tmp_path) not in res["error"] and "Program Files" not in res["error"]
+
+
+def test_strict_list_returns_names_and_refuses_path_filters(tmp_path, fake_plugin):
+    code, res = run("list", "--strict", home=tmp_path)
+    assert code == 0 and res["plugins"] == ["Fake"] and str(tmp_path) not in json.dumps(res)
+    code, res = run("list", "--strict", "--filter", str(fake_plugin.parent), home=tmp_path)
+    assert code == 1 and "not a path" in res["error"]
+
+
+def test_strip_paths_keeps_only_the_last_part():
+    msg = vst_chain.strip_paths("ValueError: Fake: could not open C:\\Program Files\\VST3\\Fake.vst3 or /home/u/x.vst3")
+    assert msg == "ValueError: Fake: could not open Fake.vst3 or x.vst3"
+
+
+@pytest.mark.parametrize("mode,query", [("list", "eq"), ("params", "Fake"), ("chains", "")])
+def test_info_node_runs_every_mode_strict(monkeypatch, mode, query):
+    node = _load_node_module()
+    seen = []
+    monkeypatch.setattr(node, "_run", lambda args, *a, **k: seen.append(args) or {"ok": True})
+    node.VSTChainInfo().run(mode, query)
+    assert seen and "--strict" in seen[0], seen
+
+
+@pytest.mark.parametrize("text,want", [
+    ("open D:\\My Plugins\\VST3\\Fake.vst3 failed", "open Fake.vst3 failed"),
+    ("state \\\\nas\\share\\states\\a.bin missing", "state a.bin missing"),
+    ("no paths here: just words", "no paths here: just words"),
+    ("mono and/or stereo, 1/2 speed", "mono and/or stereo, 1/2 speed"),
+])
+def test_strip_paths_cases(text, want):
+    assert vst_chain.strip_paths(text) == want

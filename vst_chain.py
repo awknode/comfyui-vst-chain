@@ -6,6 +6,8 @@ here moves, copies or writes plugin files.
 
   python vst_chain.py list [--filter TEXT]
   python vst_chain.py params --plugin NAME
+  python vst_chain.py list [--filter TEXT] [--strict]   (installed plugin names)
+  python vst_chain.py params --plugin NAME [--strict]   (one plugin's parameters)
   python vst_chain.py chains [--strict]        (names, defaults, revision, runnable + reason)
   python vst_chain.py doctor                   (can this Python run the engine?)
   python vst_chain.py capture --plugin NAME --name STATE   (opens the plugin's window: pick a preset, close it)
@@ -35,13 +37,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE / "examples" / "chains"
 SETTINGS_ENV = ("VST_CHAIN_HOME", "VST_CHAIN_PLUGIN_PATHS")  # carried across the Windows desktop relay
@@ -125,6 +128,16 @@ def resolve(name: str, plugins: dict[str, str], strict: bool = False) -> str:
     if len(close) == 1:
         return plugins[close[0]]
     raise ValueError(f"plugin {name!r} not found" + (f"; did you mean one of {close[:12]}" if close else ""))
+
+
+_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:|\\\\[^\\\s]+)\\(?:[^\\\n\"'<>|:*?]+\\)*[^\\\s\"'<>|:*?]*"  # Windows: folders may hold spaces
+    r"|(?<![\w.])/(?:[^/\s\"'<>|]+/)*[^/\s\"'<>|]*")  # POSIX: only where a path can start
+
+
+def strip_paths(text: str) -> str:
+    """Strict-mode errors: keep only the last part of anything that looks like a path."""
+    return _PATH_RE.sub(lambda m: re.split(r"[\\/]", m.group(0).rstrip("\\/"))[-1] or "<path>", text)
 
 
 def load(name: str, plugins: dict[str, str], plugin_name: str | None = None, strict: bool = False):
@@ -650,8 +663,11 @@ def cmd_process(a) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    strict_help = "what the ComfyUI node uses: installed plugins by name only, no paths in output or errors"
     p = sub.add_parser("list"); p.add_argument("--filter", default="")
+    p.add_argument("--strict", action="store_true", help=strict_help)
     p = sub.add_parser("params"); p.add_argument("--plugin", required=True); p.add_argument("--plugin-name")
+    p.add_argument("--strict", action="store_true", help=strict_help)
     p = sub.add_parser("capture"); p.add_argument("--plugin", required=True); p.add_argument("--name", required=True)
     p.add_argument("--plugin-name"); p.add_argument("--state-in"); p.add_argument("--minutes", type=float, default=20)
     p = sub.add_parser("chains"); p.add_argument("--strict", action="store_true")
@@ -683,11 +699,13 @@ def main() -> None:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "list":
+            if getattr(a, "strict", False) and any(c in a.filter for c in "/\\:"):
+                raise ValueError("the filter is part of a plugin name, not a path")
             pl = scan()
             names = [n for n in pl if a.filter.lower() in n.lower()]
             out({"count": len(names), "plugins": names})
         elif a.cmd == "params":
-            plugin = load(a.plugin, scan(), a.plugin_name)
+            plugin = load(a.plugin, scan(), a.plugin_name, strict=a.strict)
             out({"plugin": a.plugin, "is_instrument": bool(getattr(plugin, "is_instrument", False)),
                  "parameters": describe(plugin)})
         elif a.cmd == "chains":
@@ -715,7 +733,8 @@ def main() -> None:
     except SystemExit:
         raise
     except BaseException as e:
-        out({"error": f"{type(e).__name__}: {e}"}, 1)
+        msg = f"{type(e).__name__}: {e}"
+        out({"error": strip_paths(msg) if getattr(a, "strict", False) else msg}, 1)
 
 
 if __name__ == "__main__":

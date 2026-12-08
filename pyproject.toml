@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-vst-chain"
-version = "0.2.0"
+version = "0.2.1"
 description = "ComfyUI nodes that run audio through your installed VST3 plugins (Spotify's pedalboard): saved chains, captured plugin states, LUFS loudness and a true-peak limiter."
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -152,7 +152,8 @@ class VSTChainInfo:
         return float("nan")  # always re-read: plugins and chains change between runs
 
     def run(self, mode, query):
-        args = {"list": ["list", "--filter", query], "params": ["params", "--plugin", query],
+        # Every mode is strict through the node: plugins by installed name only, never a path.
+        args = {"list": ["list", "--strict", "--filter", query], "params": ["params", "--strict", "--plugin", query],
                 "chains": ["chains", "--strict"]}[mode]
         return (json.dumps(_run(args)),)
 
