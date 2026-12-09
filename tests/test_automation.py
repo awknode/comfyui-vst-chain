@@ -131,6 +131,17 @@ def test_example_rack_is_transparent_at_rest():
     assert np.array_equal(vst_chain.run_staged(chain, built, x, SR, []), x)
 
 
+def test_example_rack_mix_lane_on_every_stage_is_heard():
+    # A Mix lane is the one control for any rack stage: the effect inside is already set to be heard.
+    chain, _ = vst_chain.load_chain("automation-rack", strict=True)
+    x = tone(2.0)
+    for stage in range(4):
+        built = vst_chain.build_chain(chain, {}, False)
+        lanes = vst_chain.parse_automation({"lanes": [{"stage": stage, "param": "stage_mix", "points": [[0, 1]]}]})
+        y = vst_chain.run_staged(chain, built, x, SR, vst_chain.bind_lanes(lanes, chain, built))
+        assert np.max(np.abs(y[:, :x.shape[1]] - x)) > 0.01, stage
+
+
 def test_strict_process_with_automation_reports_lanes_and_digest(tmp_path):
     src, dst, lanes = tmp_path / "in.npy", tmp_path / "out.npy", tmp_path / "lanes.json"
     np.save(src, tone(3.0))
@@ -162,9 +173,9 @@ def test_knobs_lists_every_stage_with_mix_and_start_positions(tmp_path):
     stages = res["stages"]
     assert [s["label"] for s in stages] == ["Distortion", "LowpassFilter", "Delay", "Reverb"]
     mix = {s["label"]: next(k for k in s["knobs"] if k["param"] == "stage_mix")["position"] for s in stages}
-    assert mix == {"Distortion": 0.0, "LowpassFilter": 0.0, "Delay": 1.0, "Reverb": 1.0}
+    assert mix == {"Distortion": 0.0, "LowpassFilter": 0.0, "Delay": 0.0, "Reverb": 0.0}
     wet = next(k for k in stages[3]["knobs"] if k["param"] == "wet_level")
-    assert wet["position"] == pytest.approx(0.0) and res["shapes"] == ["linear", "smooth", "hold"]
+    assert wet["position"] == pytest.approx(0.35) and res["shapes"] == ["linear", "smooth", "hold"]
 
 
 def test_strict_knobs_refuses_paths(tmp_path):

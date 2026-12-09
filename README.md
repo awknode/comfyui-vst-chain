@@ -163,7 +163,8 @@ move; everything else stays as the chain sets it.
 - The report's `automation` has the lane count and a digest of the lanes, so an app can key its cache on them.
 
 `automation-rack` (in the examples) is a starting point that works without any plugins: drive, a low-pass
-filter, delay and reverb, all set out of the way so the rack changes nothing until a lane brings a stage in.
+filter, delay and reverb, all set out of the way so the rack changes nothing until a lane brings a stage in. Every
+stage starts with its Mix at 0 and the effect inside already set to be heard, so a Mix lane is all any stage needs.
 
 ## Capture a plugin's own preset
 
