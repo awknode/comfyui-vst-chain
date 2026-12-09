@@ -83,6 +83,9 @@ Read-only, no queue job, so they answer while other work runs:
   `plugin-example` cannot as shipped).
 - `GET /vst_chain/health`: whether the Python that runs the engine (`VST_CHAIN_PYTHON`, which may differ from
   ComfyUI's) has everything it needs; 200 when ready, 503 with what is missing.
+- `GET /vst_chain/knobs?chain=NAME`: every stage of a chain with the knobs automation lanes can move, each with
+  its start position (0 to 1), a display text and, for plugins, the text at 0, middle and full. Loads the
+  chain's plugins, so it takes a few seconds.
 
 ## Chains
 
@@ -114,10 +117,40 @@ A stage is either a plugin or a built-in effect:
 | `state` | a captured state from `user/states/<name>.bin` (see below) |
 | `preset` | a `.vstpreset` from `user/presets/<name>.vstpreset` (any path on the command line only) |
 | `bypass` | `true` skips the stage |
+| `stage_mix` | 0 (dry) to 1 (fully through the stage, the default), like a mixer slot's mix knob. Needs a stage that reports no latency |
 | `builtin` | a pedalboard effect: Bitcrush, Chorus, Clipping, Compressor, Delay, Distortion, Gain, HighShelfFilter, HighpassFilter, LadderFilter, Limiter, LowShelfFilter, LowpassFilter, NoiseGate, PeakFilter, Phaser, PitchShift, Reverb and others, with its own arguments |
 
 A chain's `target_lufs` (-40 to -5), `ceiling_db` (-12 to 0) and `tail_seconds` (0 to 30) are defaults; the
 node's settings win (see the audio contract above). Loudness is measured with pyloudnorm (ITU-R BS.1770).
+
+## Automation: knobs that move
+
+The VST Chain node's optional `automation` input (and `process --automation FILE`) moves knobs over time, so a
+reverb can swell in and stop, a filter can sweep or a delay can throw on one word. Only the knobs you give a lane
+move; everything else stays as the chain sets it.
+
+```json
+{"lanes": [
+  {"stage": 3, "param": "wet_level", "points": [[0, 0], [8, 0.6, "smooth"], [12, 0.6], [12.5, 0]]},
+  {"stage": 0, "param": "stage_mix", "points": [[0, 0], [16, 0], [16, 1, "hold"]]}
+]}
+```
+
+- `stage` is the stage's position in the chain, from 0. `param` is a key from `knobs` (a plugin's parameter, a
+  built-in's knob, or `stage_mix`).
+- A point is `[seconds, position]` or `[seconds, position, shape]`. The position is the knob's travel from 0 to 1
+  (a plugin parameter's normalised value; a built-in knob's range is in `knobs`). The shape is how the knob
+  travels into that point: `linear` (default), `smooth` (eases in and out) or `hold` (stays, then jumps).
+  Two points at the same time are a jump. Before the first point the knob sits at the first one; after the last
+  it stays at the last. One point is a plain knob setting.
+- Up to 64 lanes, 20,000 points each (drawn curves are dense).
+- With lanes, the chain runs in blocks of 256 samples (about 5 ms at 48 kHz) and every moving knob is set at
+  the start of each block. Without lanes it runs in one pass as before. Lanes that hold the chain's own settings
+  give exactly the same audio as no lanes.
+- The report's `automation` has the lane count and a digest of the lanes, so an app can key its cache on them.
+
+`automation-rack` (in the examples) is a starting point that works without any plugins: drive, a low-pass
+filter, delay and reverb, all set out of the way so the rack changes nothing until a lane brings a stage in.
 
 ## Capture a plugin's own preset
 

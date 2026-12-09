@@ -10,6 +10,12 @@ inline JSON and no file paths, so a ComfyUI listening on a network cannot be poi
 Read-only routes (no queue job; usable while other work runs):
   GET /vst_chain/chains  names, descriptions, stages, defaults, revision, runnable + reason
   GET /vst_chain/health  can the worker's Python run the engine (VST_CHAIN_PYTHON may differ from ComfyUI's)
+  GET /vst_chain/knobs?chain=NAME  every stage's knobs that automation lanes can move, with start positions
+  GET /vst_chain/plugins  installed plugins (name, effect/instrument, vendor) and the built-in effects
+  GET /vst_chain/chain?name=NAME  one chain's stages, for an editor
+
+Write route (chains only, by plugin NAME; a replaced chain is kept in chains/.history):
+  POST /vst_chain/chain  save a chain (see vst_chain.save_chain)
 """
 from __future__ import annotations
 
@@ -87,6 +93,10 @@ class VSTChain:
                 "expected_revision": ("STRING", {"default": "",
                                                  "tooltip": "if set, refuse to run unless the chain still has this "
                                                             "revision (from the chain list)"}),
+                "automation": ("STRING", {"default": "", "multiline": True,
+                                          "tooltip": 'knob lanes as JSON: {"lanes": [{"stage": 0, "param": "mix", '
+                                                     '"points": [[0, 0.1], [4, 0.8, "smooth"]]}]}; empty = none. '
+                                                     "GET /vst_chain/knobs?chain=NAME lists the knobs."}),
             },
         }
 
@@ -99,9 +109,13 @@ class VSTChain:
         except Exception:
             return float("nan")  # unknown: always run (the run itself reports the error)
 
-    def run(self, audio, chain, loudness, target_lufs, ceiling_dbtp, tail_seconds, expected_revision=""):
+    def run(self, audio, chain, loudness, target_lufs, ceiling_dbtp, tail_seconds, expected_revision="",
+            automation=""):
         wav = audio["waveform"]
         engine.check_channels(int(wav.shape[1]))  # refuse >2 ch before any work
+        if automation.strip():
+            # Checked here (numbers, shapes, stage index, parameter key) and again by the engine against the chain.
+            engine.parse_automation(json.loads(automation))
         import torch  # ComfyUI always has it; imported here so the engine and its tests never need it
 
         name = chain.strip()
@@ -118,6 +132,11 @@ class VSTChain:
         tmp = tempfile.mkdtemp(prefix="vst-chain-")
         outs, reports = [], []
         try:
+            if automation.strip():
+                lanes_file = os.path.join(tmp, f"automation-{uuid.uuid4().hex}.json")
+                with open(lanes_file, "w", encoding="utf-8") as f:
+                    f.write(automation)
+                args_base += ["--automation", lanes_file]
             for b in range(wav.shape[0]):
                 src = os.path.join(tmp, f"in-{uuid.uuid4().hex}.npy")
                 dst = os.path.join(tmp, f"out-{uuid.uuid4().hex}.npy")
@@ -178,6 +197,52 @@ def _register_routes() -> None:
             return web.json_response(await asyncio.to_thread(_run, ["chains", "--strict"], 120))
         except Exception as e:
             return web.json_response({"error": str(e)[:300]}, status=503)
+
+    @routes.get("/vst_chain/knobs")
+    async def vst_chain_knobs(request):
+        import re
+        name = request.query.get("chain", "")
+        if not re.fullmatch(engine.NAME_RE, name):
+            return web.json_response({"error": "a chain is chosen by its name"}, status=400)
+        try:
+            return web.json_response(await asyncio.to_thread(_run, ["knobs", "--strict", "--chain", name], 180))
+        except Exception as e:
+            return web.json_response({"error": str(e)[:300]}, status=503)
+
+    @routes.get("/vst_chain/plugins")
+    async def vst_chain_plugins(_request):
+        try:  # in-process: a folder scan and small JSON reads, no plugin is loaded
+            return web.json_response(await asyncio.to_thread(engine.plugin_rows))
+        except Exception as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=503)
+
+    @routes.get("/vst_chain/chain")
+    async def vst_chain_chain(request):
+        import re
+        name = request.query.get("name", "")
+        if not re.fullmatch(engine.NAME_RE, name):
+            return web.json_response({"error": "a chain is chosen by its name"}, status=400)
+        try:
+            return web.json_response(await asyncio.to_thread(engine.chain_detail, name))
+        except ValueError as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=404)
+        except Exception as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=503)
+
+    @routes.post("/vst_chain/chain")
+    async def vst_chain_save(request):
+        if (request.content_length or 0) > 64 * 1024:
+            return web.json_response({"error": "too large"}, status=413)
+        try:
+            doc = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected a JSON body"}, status=400)
+        try:
+            return web.json_response(await asyncio.to_thread(engine.save_chain, doc))
+        except ValueError as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=422)
+        except Exception as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=503)
 
     @routes.get("/vst_chain/health")
     async def vst_chain_health(_request):
