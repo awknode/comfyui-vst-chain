@@ -265,7 +265,7 @@ def _register_routes() -> None:
             return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=422)
         except Exception:
             return web.json_response({"error": "expected a JSON body"}, status=400)
-        try:  # a built-in or a kept answer in-process; a plugin is loaded in the worker process, never in ComfyUI
+        try:  # a kept answer in-process; otherwise the worker process builds the stage, never ComfyUI
             quick = await asyncio.to_thread(engine.stage_knobs, spec, True)
             if quick is not None:
                 return web.json_response(quick)

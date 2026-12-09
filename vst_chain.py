@@ -1117,10 +1117,22 @@ def _stage_for_knobs(spec) -> dict:
     return {"builtin": spec["builtin"]}
 
 
-def _knob_cache(st: dict, plugins: dict[str, str]) -> Path | None:
+_SCAN_RECENT: list = [0.0, None]
+
+
+def _scan_recent(seconds: float = 60.0) -> dict[str, str]:
+    """scan(), reused for a minute in a long-lived process (the route), so a kept answer comes back at once."""
+    import time
+    if _SCAN_RECENT[1] is None or time.monotonic() - _SCAN_RECENT[0] > seconds:
+        _SCAN_RECENT[:] = [time.monotonic(), scan()]
+    return _SCAN_RECENT[1]
+
+
+def _knob_cache(st: dict, plugins: dict[str, str]) -> Path:
     import hashlib
-    if "builtin" in st:
-        return None   # built-ins cost nothing to build
+    if "builtin" in st:   # pedalboard may live only in the worker's Python, so built-ins are kept too
+        key = "\n".join([VERSION, json.dumps(st, sort_keys=True)])
+        return HOME / "cache" / "knobs" / (hashlib.sha256(key.encode()).hexdigest()[:40] + ".json")
     path = resolve(st["plugin"], plugins, strict=True)
     files = [Path(path)]
     if st.get("state"):
@@ -1138,16 +1150,16 @@ def _knob_cache(st: dict, plugins: dict[str, str]) -> Path | None:
 
 
 def stage_knobs(spec, cached_only: bool = False) -> dict | None:
-    """Every knob of one stage (see above). cached_only: None unless it is quick (a built-in or a kept answer)."""
-    plugins = scan()
+    """Every knob of one stage (see above). cached_only: the kept answer, else None (nothing is loaded)."""
+    plugins = _scan_recent() if cached_only else scan()
     st = _stage_for_knobs(spec)
     cache = _knob_cache(st, plugins)
-    if cache is not None and cache.is_file():
+    if cache.is_file():
         try:
             return json.loads(cache.read_text("utf-8"))
         except ValueError:
             pass
-    if cached_only and cache is not None:
+    if cached_only:
         return None
     fx, label = build_stage(st, plugins, strict=True)
     row = knob_rows([st], {0: (fx, label)})[0]
@@ -1167,11 +1179,10 @@ def stage_knobs(spec, cached_only: bool = False) -> dict | None:
             if len(set(table)) > 1:
                 k["table"] = table
     res = {"label": row["label"], "kind": row["kind"], "count": len(row["knobs"]), "knobs": knobs}
-    if cache is not None:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_name(f".{cache.stem}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(res), "utf-8")
-        os.replace(tmp, cache)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_name(f".{cache.stem}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(res), "utf-8")
+    os.replace(tmp, cache)
     return res
 
 

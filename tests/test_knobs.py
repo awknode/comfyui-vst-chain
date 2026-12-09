@@ -42,6 +42,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("VST_CHAIN_PLUGIN_PATHS", str(folder))
     monkeypatch.setenv("VST_CHAIN_HOME", str(tmp_path / "home"))
     vst_chain.set_home()
+    monkeypatch.setattr(vst_chain, "_SCAN_RECENT", [0.0, None])
     loads = []
     real = vst_chain.build_stage
 
@@ -73,7 +74,8 @@ def test_plugin_knobs_carry_the_plugins_own_text_and_are_kept(home):
     assert len(list((home.home / "cache" / "knobs").glob("*.json"))) == 1
 
 
-def test_a_changed_plugin_file_reads_again(home):
+def test_a_changed_plugin_file_reads_again(home, monkeypatch):
+    monkeypatch.setattr(vst_chain, "_scan_recent", vst_chain.scan)
     vst_chain.stage_knobs({"plugin": "Verbmaster"})
     assert vst_chain.stage_knobs({"plugin": "Verbmaster"}, cached_only=True) is not None
     import os
@@ -82,11 +84,12 @@ def test_a_changed_plugin_file_reads_again(home):
     assert vst_chain.stage_knobs({"plugin": "Verbmaster"}, cached_only=True) is None
 
 
-def test_builtin_knobs_are_quick_and_never_cached(home):
-    res = vst_chain.stage_knobs({"builtin": "Reverb"}, cached_only=True)
+def test_builtin_knobs_are_kept_too(home):
+    assert vst_chain.stage_knobs({"builtin": "Reverb"}, cached_only=True) is None
+    res = vst_chain.stage_knobs({"builtin": "Reverb"})
     keys = [k["param"] for k in res["knobs"]]
     assert keys[0] == "stage_mix" and "wet_level" in keys and "room_size" in keys
-    assert not (home.home / "cache").exists()
+    assert vst_chain.stage_knobs({"builtin": "Reverb"}, cached_only=True) == res
 
 
 def test_a_saved_stage_shows_its_own_settings(home):
