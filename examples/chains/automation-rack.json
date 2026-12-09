@@ -1,9 +1,9 @@
 {
-  "description": "Drive, filter, delay and reverb that start out of the way, for automation lanes: raise a stage's Mix where you want it in. Each effect inside is already set to be heard. Built-in effects only.",
+  "description": "Drive, filter, delay and reverb for automation lanes: the low-pass sits open (sweep its cutoff down), the others come in through their Mix. Each effect is already set to be heard. Built-in effects only.",
   "tail_seconds": 2.0,
   "chain": [
     {"builtin": "Distortion", "drive_db": 24.0, "stage_mix": 0.0},
-    {"builtin": "LowpassFilter", "cutoff_frequency_hz": 2000.0, "stage_mix": 0.0},
+    {"builtin": "LowpassFilter", "cutoff_frequency_hz": 20000.0},
     {"builtin": "Delay", "delay_seconds": 0.375, "feedback": 0.35, "mix": 0.4, "stage_mix": 0.0},
     {"builtin": "Reverb", "room_size": 0.8, "damping": 0.4, "wet_level": 0.35, "dry_level": 0.5, "width": 1.0, "stage_mix": 0.0}
   ]

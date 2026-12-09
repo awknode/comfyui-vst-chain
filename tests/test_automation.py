@@ -125,19 +125,22 @@ def test_bad_stage_mix_makes_the_chain_not_runnable(tmp_path, monkeypatch):
 
 
 def test_example_rack_is_transparent_at_rest():
+    # Off stages pass the sound bit for bit; the open low-pass (20 kHz) leaves a 220 Hz tone within 0.01 dB.
     chain, _ = vst_chain.load_chain("automation-rack", strict=True)
     x = tone(2.0)
     built = vst_chain.build_chain(chain, {}, False)
-    assert np.array_equal(vst_chain.run_staged(chain, built, x, SR, []), x)
+    y = vst_chain.run_staged(chain, built, x, SR, [])
+    rms = lambda a: float(np.sqrt(np.mean(a[:, SR // 10:SR] ** 2)))
+    assert abs(20 * np.log10(rms(y) / rms(x))) < 0.01
 
 
-def test_example_rack_mix_lane_on_every_stage_is_heard():
-    # A Mix lane is the one control for any rack stage: the effect inside is already set to be heard.
+def test_example_rack_lanes_are_heard():
+    # The low-pass is played with its cutoff (swept down from open); drive, delay and reverb come in through their Mix.
     chain, _ = vst_chain.load_chain("automation-rack", strict=True)
-    x = tone(2.0)
-    for stage in range(4):
+    x = tone(2.0, hz=4000.0)
+    for stage, param, pos in ((0, "stage_mix", 1), (1, "cutoff_frequency_hz", 0.3), (2, "stage_mix", 1), (3, "stage_mix", 1)):
         built = vst_chain.build_chain(chain, {}, False)
-        lanes = vst_chain.parse_automation({"lanes": [{"stage": stage, "param": "stage_mix", "points": [[0, 1]]}]})
+        lanes = vst_chain.parse_automation({"lanes": [{"stage": stage, "param": param, "points": [[0, pos]]}]})
         y = vst_chain.run_staged(chain, built, x, SR, vst_chain.bind_lanes(lanes, chain, built))
         assert np.max(np.abs(y[:, :x.shape[1]] - x)) > 0.01, stage
 
@@ -173,7 +176,9 @@ def test_knobs_lists_every_stage_with_mix_and_start_positions(tmp_path):
     stages = res["stages"]
     assert [s["label"] for s in stages] == ["Distortion", "LowpassFilter", "Delay", "Reverb"]
     mix = {s["label"]: next(k for k in s["knobs"] if k["param"] == "stage_mix")["position"] for s in stages}
-    assert mix == {"Distortion": 0.0, "LowpassFilter": 0.0, "Delay": 0.0, "Reverb": 0.0}
+    assert mix == {"Distortion": 0.0, "LowpassFilter": 1.0, "Delay": 0.0, "Reverb": 0.0}
+    cutoff = next(k for k in stages[1]["knobs"] if k["param"] == "cutoff_frequency_hz")
+    assert cutoff["position"] == pytest.approx(1.0)
     wet = next(k for k in stages[3]["knobs"] if k["param"] == "wet_level")
     assert wet["position"] == pytest.approx(0.35) and res["shapes"] == ["linear", "smooth", "hold"]
 
