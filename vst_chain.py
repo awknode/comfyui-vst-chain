@@ -898,9 +898,59 @@ def plugin_facts(path: str) -> dict:
     return facts
 
 
+def fl_plugin_db() -> list[Path]:
+    """FL Studio's plugin database (Effects and Generators, per format), when FL Studio is installed here. Set
+    VST_CHAIN_FL_PLUGIN_DB to its "Installed" folder if it lives elsewhere."""
+    given = os.environ.get("VST_CHAIN_FL_PLUGIN_DB")
+    if given:
+        return [Path(given)]
+    rel = Path("Image-Line") / "FL Studio" / "Presets" / "Plugin database" / "Installed"
+    docs = [Path.home() / "Documents", Path.home() / "OneDrive" / "Documents"]
+    return [d / rel for d in docs if (d / rel).is_dir()]
+
+
+def fl_kinds() -> dict[str, str]:
+    """Bundle name (lower case) -> effect / instrument, from FL Studio's sorted plugin database (FL scanned them)."""
+    kinds: dict[str, str] = {}
+    for db in fl_plugin_db():
+        for folder, kind in (("Effects", "effect"), ("Generators", "instrument")):
+            for nfo in sorted((db / folder).glob("*/*.nfo")):
+                try:
+                    text = nfo.read_text("utf-8", errors="replace")[:20000]
+                except OSError:
+                    continue
+                for path in re.findall(r"^ps_file_filename_\d+=(.+)$", text, re.M):
+                    bundle = next((part for part in re.split(r"[\\/]", path.strip()) if part.lower().endswith(".vst3")), None)
+                    if bundle:
+                        kinds.setdefault(bundle[:-5].lower(), kind)
+    return kinds
+
+
+def _vendor_folder(path: str) -> str | None:
+    """Most installers put a plugin in a vendor folder (VST3/<Vendor>/<Plugin>.vst3): that folder's name."""
+    bundle = _bundle_of(path) or Path(path)
+    for root in vst3_roots():
+        try:
+            rel = bundle.relative_to(root).parts
+        except ValueError:
+            continue
+        return rel[0][:80] if len(rel) > 1 else None
+    return None
+
+
 def plugin_rows(plugins: dict[str, str] | None = None) -> dict:
+    """Every installed plugin: name, kind (effect / instrument / unknown) and vendor, never a path. Kind comes from
+    the bundle's moduleinfo.json, else FL Studio's plugin database; vendor from moduleinfo.json, else the folder."""
     plugins = scan() if plugins is None else plugins
-    rows = [{"name": name, **plugin_facts(path)} for name, path in plugins.items()]
+    fl = fl_kinds()
+    rows = []
+    for name, path in plugins.items():
+        facts = plugin_facts(path)
+        if facts["kind"] == "unknown" and name.lower() in fl:
+            facts["kind"] = fl[name.lower()]
+        if not facts["vendor"]:
+            facts["vendor"] = _vendor_folder(path)
+        rows.append({"name": name, **facts})
     return {"count": len(rows), "plugins": rows, "builtins": sorted(BUILTINS),
             "movable": {name: sorted(knobs) for name, knobs in BUILTIN_KNOBS.items()}}
 
@@ -980,7 +1030,7 @@ def save_chain(doc) -> dict:
                 raise ValueError(f"stage {n}: plugin is an installed plugin's name")
             hit = resolve(st["plugin"], plugins, strict=True)
             exact = next(k for k, v in plugins.items() if v == hit)
-            if plugin_facts(hit)["kind"] == "instrument":
+            if plugin_facts(hit)["kind"] == "instrument" or fl_kinds().get(exact.lower()) == "instrument":
                 raise ValueError(f"{exact} is an instrument, not an effect")
             out_st = {"plugin": exact}
         else:

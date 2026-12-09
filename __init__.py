@@ -191,6 +191,14 @@ def _register_routes() -> None:
 
     routes = PromptServer.instance.routes
 
+    def _warm():
+        try:  # the first plugin scan reads thousands of small files from a cold disk; do it before anyone waits on it
+            engine.plugin_rows()
+        except Exception:
+            pass
+    import threading
+    threading.Thread(target=_warm, name="vst-chain-warm", daemon=True).start()
+
     @routes.get("/vst_chain/chains")
     async def vst_chain_chains(_request):
         try:

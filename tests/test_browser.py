@@ -153,3 +153,21 @@ def test_node_registers_the_browser_routes_only_inside_comfyui():
     src = (HERE / "__init__.py").read_text()
     for route in ('"/vst_chain/plugins"', '"/vst_chain/chain"'):
         assert route in src
+
+
+def test_kind_from_fl_studio_database_and_vendor_from_folder(home, tmp_path, monkeypatch):
+    folder = Path(vst_chain.os.environ["VST_CHAIN_PLUGIN_PATHS"])
+    bundle(folder / "Tapeco", "Tapeline")                     # vendor folder, no moduleinfo
+    bundle(folder, "Padking")
+    db = tmp_path / "fl"
+    (db / "Effects" / "VST3").mkdir(parents=True)
+    (db / "Generators" / "VST3").mkdir(parents=True)
+    (db / "Effects" / "VST3" / "Tape Line.nfo").write_text("ps_name=Tape Line\nps_file_filename_0=C:\\\\VST3\\\\Tapeco\\\\Tapeline.vst3\\\\Contents\\\\x86_64-win\\\\Tapeline.vst3\n")
+    (db / "Generators" / "VST3" / "Padking.nfo").write_text("ps_file_filename_0=C:\\\\VST3\\\\Padking.vst3\n")
+    monkeypatch.setenv("VST_CHAIN_FL_PLUGIN_DB", str(db))
+    rows = {r["name"]: r for r in vst_chain.plugin_rows()["plugins"]}
+    assert rows["Tapeline"] == {"name": "Tapeline", "kind": "effect", "vendor": "Tapeco"}
+    assert rows["Padking"]["kind"] == "instrument" and rows["Padking"]["vendor"] is None
+    assert rows["Verbmaster"]["vendor"] == "Acme"                # moduleinfo wins over the folder
+    with pytest.raises(ValueError, match="instrument"):
+        vst_chain.save_chain({"name": "x", "stages": [{"plugin": "Padking"}]})
