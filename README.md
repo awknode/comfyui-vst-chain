@@ -86,6 +86,19 @@ Read-only, no queue job, so they answer while other work runs:
 - `GET /vst_chain/knobs?chain=NAME`: every stage of a chain with the knobs automation lanes can move, each with
   its start position (0 to 1), a display text and, for plugins, the text at 0, middle and full. Loads the
   chain's plugins, so it takes a few seconds.
+- `GET /vst_chain/plugins`: installed plugins (name, effect / instrument / unknown, vendor; never a path) and the
+  built-in effects. `GET /vst_chain/chain?name=NAME`: one chain's stages, for an editor.
+- `POST /vst_chain/stage_knobs` with `{"plugin": NAME}`, `{"builtin": NAME}` or `{"chain": NAME, "stage": i}`:
+  every knob of that one stage (a saved stage with its state and settings applied), each with the plugin's own
+  label, position and text, plus a `table` of the plugin's text at every step of a switch or at 0 to 100 % of a
+  knob's travel, so an editor shows real values while a slider moves. Kept in `<home>/cache/knobs` until the
+  plugin or its state file changes, so only the first read loads the plugin.
+
+Write route: `POST /vst_chain/chain` saves a chain by plugin names. Each stage is `{"plugin": NAME}`,
+`{"builtin": NAME}` or `{"keep": i}` (stage i of the chain being edited, given as `base: {name, revision}`), with
+optional `bypass`, `stage_mix` and `knobs: {key: position 0..1}`. A plugin's knobs are saved as `raw_params`,
+applied after its state or preset, so only the knobs you moved change; a built-in's become its settings. A
+replaced chain is kept in `chains/.history`.
 
 ## Chains
 

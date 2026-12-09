@@ -13,6 +13,8 @@ Read-only routes (no queue job; usable while other work runs):
   GET /vst_chain/knobs?chain=NAME  every stage's knobs that automation lanes can move, with start positions
   GET /vst_chain/plugins  installed plugins (name, effect/instrument, vendor) and the built-in effects
   GET /vst_chain/chain?name=NAME  one chain's stages, for an editor
+  POST /vst_chain/stage_knobs  one stage's knobs with the plugin's own value text ({"plugin": NAME} |
+                               {"builtin": NAME} | {"chain": NAME, "stage": i}); kept in <home>/cache/knobs
 
 Write route (chains only, by plugin NAME; a replaced chain is kept in chains/.history):
   POST /vst_chain/chain  save a chain (see vst_chain.save_chain)
@@ -247,6 +249,27 @@ def _register_routes() -> None:
             return web.json_response({"error": "expected a JSON body"}, status=400)
         try:
             return web.json_response(await asyncio.to_thread(engine.save_chain, doc))
+        except ValueError as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=422)
+        except Exception as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=503)
+
+    @routes.post("/vst_chain/stage_knobs")
+    async def vst_chain_stage_knobs(request):
+        if (request.content_length or 0) > 4096:
+            return web.json_response({"error": "too large"}, status=413)
+        try:
+            spec = await request.json()
+            engine._stage_for_knobs(spec)   # checked here before any process starts
+        except ValueError as e:
+            return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=422)
+        except Exception:
+            return web.json_response({"error": "expected a JSON body"}, status=400)
+        try:  # a built-in or a kept answer in-process; a plugin is loaded in the worker process, never in ComfyUI
+            quick = await asyncio.to_thread(engine.stage_knobs, spec, True)
+            if quick is not None:
+                return web.json_response(quick)
+            return web.json_response(await asyncio.to_thread(_run, ["stage-knobs", "--strict", "--spec", json.dumps(spec)], 180))
         except ValueError as e:
             return web.json_response({"error": engine.strip_paths(str(e))[:300]}, status=422)
         except Exception as e:

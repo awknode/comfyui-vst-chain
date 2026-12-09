@@ -48,7 +48,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE / "examples" / "chains"
 SETTINGS_ENV = ("VST_CHAIN_HOME", "VST_CHAIN_PLUGIN_PATHS")  # carried across the Windows desktop relay
@@ -990,6 +990,7 @@ def save_chain(doc) -> dict:
     """Save a chain from an editor. doc: {"name", "stages": [{"plugin": NAME} | {"builtin": NAME} | {"keep": i}, each
     with optional "bypass" and "stage_mix"], optional "base": {"name", "revision"} (the chain being edited: "keep"
     copies its stage i with every setting, and the save is refused if it changed since it was read), "description",
+    optional "knobs" per stage ({key: position 0..1}, see _stage_knob_edits),
     "target_lufs", "tail_seconds", "ceiling_db", "replace" (needed to overwrite a chain of that name)."""
     import shutil
     import time
@@ -1015,7 +1016,7 @@ def save_chain(doc) -> dict:
     for n, st in enumerate(given, 1):
         if not isinstance(st, dict) or len([k for k in ("plugin", "builtin", "keep") if k in st]) != 1:
             raise ValueError(f"stage {n} is one of plugin, builtin or keep")
-        extra = set(st) - {"plugin", "builtin", "keep", "bypass", "stage_mix"}
+        extra = set(st) - {"plugin", "builtin", "keep", "bypass", "stage_mix", "knobs"}
         if extra:
             raise ValueError(f"stage {n}: unknown keys {sorted(extra)}")
         if "keep" in st:
@@ -1047,6 +1048,8 @@ def save_chain(doc) -> dict:
             out_st["stage_mix"] = stage_mix_of({"stage_mix": st["stage_mix"]})
             if out_st["stage_mix"] == 1.0:
                 out_st.pop("stage_mix")
+        if "knobs" in st:
+            _stage_knob_edits(st, out_st, n)
         stages.append(out_st)
     meta = {k: v for k, v in base_defaults.items() if k in ("description", "target_lufs", "tail_seconds", "ceiling_db")}
     for key in ("description", "target_lufs", "tail_seconds", "ceiling_db"):
@@ -1073,6 +1076,129 @@ def save_chain(doc) -> dict:
     tmp.write_text(json.dumps({**meta, "chain": stages}, indent=2) + "\n", "utf-8")
     os.replace(tmp, dest)
     return {"saved": name, "replaced": exists, "kept_previous": kept is not None, "chain": inspect_chain(name, plugins)}
+
+
+# ---- Knobs per stage: what an editor shows for one stage ----------------------------------------------------------
+# One stage on its own (an installed plugin by name, a built-in effect, or stage i of a saved chain with its state,
+# preset and settings applied) and every knob it has: key, the plugin's own label, its position (0..1) and the
+# plugin's own text for it. A plugin knob also carries a table: the plugin's text at each step of a switch, else at
+# 0, 1, ... 100 % of its travel, so an editor can show "2.4 kHz" while a slider moves without asking the plugin again.
+# Loading a plugin takes seconds, so the answer is kept in <home>/cache/knobs, keyed on the stage, the plugin's file
+# and its state/preset files; a changed plugin or state reads again.
+KNOB_TABLE = 101
+MAX_KNOBS = 2048        # knobs listed per stage
+MAX_TABLED = 512        # knobs given a text table (the rest show their position)
+MAX_KNOB_EDITS = 512    # knobs a saved stage may set
+KNOB_KEY = r"[A-Za-z_][A-Za-z0-9_]{0,99}"
+
+
+def _stage_for_knobs(spec) -> dict:
+    if not isinstance(spec, dict) or len([k for k in ("plugin", "builtin", "chain") if k in spec]) != 1:
+        raise ValueError('knobs are read for {"plugin": NAME}, {"builtin": NAME} or {"chain": NAME, "stage": i}')
+    if "chain" in spec:
+        name, i = spec.get("chain"), spec.get("stage")
+        if not isinstance(name, str) or not re.fullmatch(NAME_RE, name):
+            raise ValueError("a chain is chosen by its name")
+        if isinstance(i, bool) or not isinstance(i, int):
+            raise ValueError("stage is the stage's position in the chain, from 0")
+        stages, _defaults = load_chain(name, strict=True)
+        if not 0 <= i < len(stages):
+            raise ValueError(f"chain {name!r} has {len(stages)} stages")
+        st = {k: v for k, v in stages[i].items() if k != "bypass"}  # a bypassed stage has knobs too
+        if any(_has_path(st.get(k)) for k in ("plugin", "state", "preset")):
+            raise ValueError("that stage names a file by path; edit that chain by hand")
+        return st
+    if "plugin" in spec:
+        if not isinstance(spec["plugin"], str) or _has_path(spec["plugin"]):
+            raise ValueError("a plugin is given by its installed name, not a path")
+        return {"plugin": spec["plugin"]}
+    if spec["builtin"] not in BUILTINS:
+        raise ValueError(f"builtin is one of {sorted(BUILTINS)}")
+    return {"builtin": spec["builtin"]}
+
+
+def _knob_cache(st: dict, plugins: dict[str, str]) -> Path | None:
+    import hashlib
+    if "builtin" in st:
+        return None   # built-ins cost nothing to build
+    path = resolve(st["plugin"], plugins, strict=True)
+    files = [Path(path)]
+    if st.get("state"):
+        files.append(state_path(st["state"], True))
+    if st.get("preset"):
+        files.append(preset_path(st["preset"], True))
+    parts = [VERSION, json.dumps(st, sort_keys=True), path]
+    for f in files:
+        try:
+            info = f.stat()
+            parts.append(f"{info.st_size}:{info.st_mtime_ns}")
+        except OSError:
+            parts.append("missing")
+    return HOME / "cache" / "knobs" / (hashlib.sha256("\n".join(parts).encode()).hexdigest()[:40] + ".json")
+
+
+def stage_knobs(spec, cached_only: bool = False) -> dict | None:
+    """Every knob of one stage (see above). cached_only: None unless it is quick (a built-in or a kept answer)."""
+    plugins = scan()
+    st = _stage_for_knobs(spec)
+    cache = _knob_cache(st, plugins)
+    if cache is not None and cache.is_file():
+        try:
+            return json.loads(cache.read_text("utf-8"))
+        except ValueError:
+            pass
+    if cached_only and cache is not None:
+        return None
+    fx, label = build_stage(st, plugins, strict=True)
+    row = knob_rows([st], {0: (fx, label)})[0]
+    knobs = row["knobs"][:MAX_KNOBS]
+    if "plugin" in st:
+        params = fx.parameters
+        for n, k in enumerate(knobs):
+            p = params.get(k["param"])
+            if p is None or n > MAX_TABLED:
+                continue
+            steps = k.get("steps")
+            xs = [j / (steps - 1) for j in range(steps)] if steps else [j / (KNOB_TABLE - 1) for j in range(KNOB_TABLE)]
+            try:
+                table = [str(p.get_text_for_raw_value(x))[:24] for x in xs]
+            except Exception:
+                continue
+            if len(set(table)) > 1:
+                k["table"] = table
+    res = {"label": row["label"], "kind": row["kind"], "count": len(row["knobs"]), "knobs": knobs}
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f".{cache.stem}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(res), "utf-8")
+        os.replace(tmp, cache)
+    return res
+
+
+def _stage_knob_edits(st: dict, out_st: dict, n: int) -> None:
+    """A saved stage's "knobs": {key: position 0..1}. A plugin's go into raw_params, set after its state and preset
+    (so only the knobs moved change); a built-in's become its settings; stage_mix is the stage's mix."""
+    edits = st["knobs"]
+    if not isinstance(edits, dict) or len(edits) > MAX_KNOB_EDITS:
+        raise ValueError(f"stage {n}: knobs is an object of up to {MAX_KNOB_EDITS} positions")
+    for key, pos in edits.items():
+        if not isinstance(key, str) or not re.fullmatch(KNOB_KEY, key):
+            raise ValueError(f"stage {n}: a knob is a key from the stage's knob list")
+        if isinstance(pos, bool) or not isinstance(pos, (int, float)) or not np.isfinite(pos) or not 0.0 <= pos <= 1.0:
+            raise ValueError(f"stage {n}: knob {key} is a position from 0 to 1")
+        pos = round(float(pos), 6)
+        if key == STAGE_MIX:
+            if "stage_mix" not in st:
+                out_st.pop(STAGE_MIX, None)
+                if pos < 1.0:
+                    out_st[STAGE_MIX] = pos
+        elif "builtin" in out_st:
+            spec = BUILTIN_KNOBS.get(out_st["builtin"], {}).get(key)
+            if spec is None:
+                raise ValueError(f"stage {n}: {out_st['builtin']} has no knob {key!r}")
+            out_st[key] = round(knob_to_value(spec, pos), 6)
+        else:
+            out_st.setdefault("raw_params", {})[key] = pos
 
 
 def cmd_process(a) -> None:
@@ -1162,6 +1288,9 @@ def main() -> None:
     p = sub.add_parser("chain", help="one saved chain's stages, for an editor"); p.add_argument("--name", required=True)
     p = sub.add_parser("save", help="save a chain from a JSON file (see save_chain)"); p.add_argument("--file", required=True)
     p.add_argument("--strict", action="store_true", help=strict_help)
+    p = sub.add_parser("stage-knobs", help="one stage's knobs, for an editor (see stage_knobs)")
+    p.add_argument("--spec", required=True, help='{"plugin": NAME} | {"builtin": NAME} | {"chain": NAME, "stage": i}')
+    p.add_argument("--strict", action="store_true", help=strict_help)
     sub.add_parser("doctor")
     p = sub.add_parser("state"); p.add_argument("--plugin", required=True); p.add_argument("--out", required=True)
     p.add_argument("--plugin-name"); p.add_argument("--state-in"); p.add_argument("--params", default="{}")
@@ -1211,6 +1340,8 @@ def main() -> None:
             out(chain_detail(a.name))
         elif a.cmd == "save":
             out(save_chain(json.loads(Path(a.file).read_text("utf-8"))))
+        elif a.cmd == "stage-knobs":
+            out(stage_knobs(json.loads(a.spec)))
         elif a.cmd == "doctor":
             cmd_doctor()
         elif a.cmd == "state":
